@@ -4,7 +4,7 @@
 Plugin Name: NR Full Fields Export
 Plugin URI: http://URI_Of_Page_Describing_Plugin_and_Updates
 Description: Exports all page data (H1, Title Tags, Metadata, site structure, and custom fields) to CSV directly from the admin GUI - no terminal/WP-CLI step required.
-Version: 1.11
+Version: 1.2
 Author: NativeRank
 Author URI: http://URI_Of_The_Plugin_Author
 License: A "Slug" license name e.g. GPL2
@@ -13,6 +13,11 @@ License: A "Slug" license name e.g. GPL2
 
 const NR_FULL_EXPORT_FOLDER = WP_CONTENT_DIR . '/uploads/nr-full-exports/';
 define( 'NR_FULL_EXPORT_URL', content_url( '/uploads/nr-full-exports' ) );
+
+// Placeholder domain for the content-only export's "url" column. The nativerank-seo-wp
+// importer only ever extracts the path via parse_url() and discards the domain, so this
+// never needs to be a real/production domain.
+const NR_FULL_CONTENT_EXPORT_DOMAIN = 'https://www.site-domain.com';
 require 'lib/plugin-update-checker/plugin-update-checker.php';
 
 add_action( 'plugins_loaded', function () {
@@ -166,7 +171,59 @@ class NR_FULL_EXPORTER {
 		return $this->processAllPages();
 	}
 
-	public static function arrayToCsv( $data = [], $csvFile = 'seo-export.csv' ) {
+	private function processContentOnlyPages() {
+
+		$out      = array( array( 'url', 'content' ) );
+		$defaults = array(
+			'depth'        => 0,
+			'show_date'    => '',
+			'date_format'  => get_option( 'date_format' ),
+			'child_of'     => 0,
+			'exclude'      => '',
+			'title'        => __( 'Pages' ),
+			'echo'         => 1,
+			'authors'      => '',
+			'sort_column'  => 'menu_order, post_title',
+			'link_before'  => '',
+			'link_after'   => '',
+			'item_spacing' => 'preserve',
+			'walker'       => '',
+		);
+
+		$r                 = wp_parse_args( '', $defaults );
+		$r['hierarchical'] = 0;
+		$pages             = get_pages( $r );
+
+		$this->progress = $this->startProgress( 'Gathering Content', count( $pages ) );
+
+		foreach ( $pages as $page ) {
+			$url = trailingslashit( NR_FULL_CONTENT_EXPORT_DOMAIN . '/' . get_page_uri( $page->ID ) );
+
+			$out[] = array( $url, wp_slash( $page->post_content ) );
+
+			if ( $this->progress ) {
+				$this->progress->tick();
+			}
+		}
+
+		if ( $this->progress ) {
+			$this->progress->finish();
+		}
+
+		$header = array_shift( $out );
+		usort( $out, function ( $a, $b ) {
+			return strcasecmp( $a[0], $b[0] );
+		} );
+		array_unshift( $out, $header );
+
+		return $out;
+	}
+
+	public function exportContentOnly() {
+		return $this->processContentOnlyPages();
+	}
+
+	public static function arrayToCsv( $data = [], $csvFile = 'full-seo-export.csv' ) {
 
 		$progress = null;
 		if ( defined( 'WP_CLI' ) && WP_CLI ) {
@@ -234,6 +291,13 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
 		WP_CLI::success( "Exported to {$path['url']}" );
 		WP_CLI::success( "Exported to {$path['path']}" );
 	} );
+
+	WP_CLI::add_command( 'nr-full-export-content', function () {
+		WP_CLI::log( 'Starting Content-Only Export' );
+		$path = run_nr_full_content_export();
+		WP_CLI::success( "Exported to {$path['url']}" );
+		WP_CLI::success( "Exported to {$path['path']}" );
+	} );
 }
 
 
@@ -243,7 +307,17 @@ function run_nr_full_export() {
 	date_default_timezone_set( 'America/Denver' );
 	$time = date( 'm_d_Y_h-i-s_a', time() );
 
-	return NR_FULL_EXPORTER::arrayToCsv( $pages, "seo-export-$time.csv" );
+	return NR_FULL_EXPORTER::arrayToCsv( $pages, "full-seo-export-$time.csv" );
+}
+
+
+// Runs the content-only export and writes the CSV. Shared by the WP-CLI command and the admin-post handler below.
+function run_nr_full_content_export() {
+	$pages = ( new NR_FULL_EXPORTER() )->exportContentOnly();
+	date_default_timezone_set( 'America/Denver' );
+	$time = date( 'm_d_Y_h-i-s_a', time() );
+
+	return NR_FULL_EXPORTER::arrayToCsv( $pages, "content-only-export-$time.csv" );
 }
 
 
@@ -264,6 +338,20 @@ add_action( 'admin_post_nr_full_run_export', function () {
 	run_nr_full_export();
 
 	wp_safe_redirect( add_query_arg( 'nr_full_export', 'done', admin_url( 'admin.php?page=nr-full-export' ) ) );
+	exit;
+} );
+
+// Handles the "Run Content-Only Export" button: runs the content-only export in-process, then redirects back.
+add_action( 'admin_post_nr_full_run_content_export', function () {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( 'Unauthorized', 403 );
+	}
+	check_admin_referer( 'nr_full_run_content_export' );
+
+	@set_time_limit( 0 );
+	run_nr_full_content_export();
+
+	wp_safe_redirect( add_query_arg( 'nr_full_content_export', 'done', admin_url( 'admin.php?page=nr-full-export' ) ) );
 	exit;
 } );
 
@@ -336,6 +424,10 @@ function nr_full_export_page() {
 		echo "<div class='notice notice-warning'><p><strong>$fileCount</strong> Files Deleted</p></div>";
 	}
 
+	if ( isset( $_GET['nr_full_content_export'] ) && $_GET['nr_full_content_export'] === 'done' ) {
+		echo "<div class='updated'><p><strong>Content-only export complete.</strong></p></div>";
+	}
+
 	// List Available Files
 	$files = nr_full_list_export_files();
 
@@ -346,7 +438,13 @@ function nr_full_export_page() {
         <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block">
 			<?php wp_nonce_field( 'nr_full_run_export' ); ?>
             <input type="hidden" name="action" value="nr_full_run_export">
-            <button type="submit" class="button button-primary">Run Export</button>
+            <button type="submit" class="button button-primary">Run Full Export</button>
+        </form>
+
+        <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block">
+			<?php wp_nonce_field( 'nr_full_run_content_export' ); ?>
+            <input type="hidden" name="action" value="nr_full_run_content_export">
+            <button type="submit" class="button button-primary">Run Content-Only Export</button>
         </form>
 
         <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block">
@@ -354,6 +452,13 @@ function nr_full_export_page() {
             <input type="hidden" name="action" value="nr_full_purge_export">
             <button type="submit" class="button button-delete" onclick="return confirm('Delete all existing export files?');">Purge Old Exports</button>
         </form>
+
+        <h2>CLI Commands</h2>
+        <p>Both exports are also available via WP-CLI, for scripting or scheduled runs:</p>
+        <ul>
+            <li><code>wp nr-full-export-all</code> &mdash; runs the full fields export (same as "Run Full Export" above).<br>Example: <code>wp nr-full-export-all</code></li>
+            <li><code>wp nr-full-export-content</code> &mdash; runs the content-only export (same as "Run Content-Only Export" above).<br>Example: <code>wp nr-full-export-content</code></li>
+        </ul>
 
         <h2>Available Files in Exports Folder</h2>
         <ul>
