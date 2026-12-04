@@ -4,7 +4,7 @@
 Plugin Name: NR Full Fields Export
 Plugin URI: http://URI_Of_Page_Describing_Plugin_and_Updates
 Description: Exports all page data (H1, Title Tags, Metadata, site structure, and custom fields) to CSV directly from the admin GUI - no terminal/WP-CLI step required.
-Version: 1.30
+Version: 1.31
 Author: NativeRank
 Author URI: http://URI_Of_The_Plugin_Author
 License: A "Slug" license name e.g. GPL2
@@ -397,7 +397,7 @@ add_action( 'admin_post_nr_full_run_content_export', function () {
 	exit;
 } );
 
-// Handles the "Run Fields-Only Export" button: runs the fields-only export in-process, then redirects back.
+// Handles the "Run Fields - No Content Export" button: runs the fields-only export in-process, then redirects back.
 add_action( 'admin_post_nr_full_run_fields_only_export', function () {
 	if ( ! current_user_can( 'manage_options' ) ) {
 		wp_die( 'Unauthorized', 403 );
@@ -510,7 +510,7 @@ function nr_full_export_page() {
         <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block">
 			<?php wp_nonce_field( 'nr_full_run_fields_only_export' ); ?>
             <input type="hidden" name="action" value="nr_full_run_fields_only_export">
-            <button type="submit" class="button button-primary">Run Fields-Only Export</button>
+            <button type="submit" class="button button-primary">Run Fields - No Content Export</button>
         </form>
 
         <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block">
@@ -520,11 +520,12 @@ function nr_full_export_page() {
         </form>
 
         <h2>CLI Commands</h2>
-        <p>All exports are also available via WP-CLI, for scripting or scheduled runs:</p>
+        <p>All exports are also available via WP-CLI, for scripting or scheduled runs.</p>
+        <p><strong>CLI SSH (Kinsta credentials) &gt; cd public:</strong></p>
         <ul>
             <li><code>wp nr-full-export-all</code> &mdash; runs the full fields export (same as "Run Full Export" above).<br>Example: <code>wp nr-full-export-all</code></li>
             <li><code>wp nr-full-export-content</code> &mdash; runs the content-only export (same as "Run Content-Only Export" above).<br>Example: <code>wp nr-full-export-content</code></li>
-            <li><code>wp nr-full-export-fields-only</code> &mdash; runs the fields-only export, i.e. everything the full export has except the content column (same as "Run Fields-Only Export" above).<br>Example: <code>wp nr-full-export-fields-only</code></li>
+            <li><code>wp nr-full-export-fields-only</code> &mdash; runs the fields-only export, i.e. everything the full export has except the content column (same as "Run Fields - No Content Export" above).<br>Example: <code>wp nr-full-export-fields-only</code></li>
         </ul>
 
         <h2>Available Files in Exports Folder</h2>
