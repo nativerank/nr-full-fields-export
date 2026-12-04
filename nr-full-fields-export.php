@@ -4,7 +4,7 @@
 Plugin Name: NR Full Fields Export
 Plugin URI: http://URI_Of_Page_Describing_Plugin_and_Updates
 Description: Exports all page data (H1, Title Tags, Metadata, site structure, and custom fields) to CSV directly from the admin GUI - no terminal/WP-CLI step required.
-Version: 1.21
+Version: 1.30
 Author: NativeRank
 Author URI: http://URI_Of_The_Plugin_Author
 License: A "Slug" license name e.g. GPL2
@@ -44,7 +44,7 @@ class NR_FULL_EXPORTER {
 		return null;
 	}
 
-	private function processAllPages() {
+	private function processAllPages( $includeContent = true ) {
 
 		$out      = array();
 		$defaults = array(
@@ -94,12 +94,18 @@ class NR_FULL_EXPORTER {
 			'meta_description',
 			'parent_page',
 			'slug',
-			'content',
+		);
+
+		if ( $includeContent ) {
+			$titles[] = 'content';
+		}
+
+		$titles = array_merge( $titles, array(
 			'template',
 			'page_type',
 			'featured_image',
 			'body_images'
-		);
+		) );
 
 
 		$titles = array_merge( $titles, $result, $CF_KEYS );
@@ -113,10 +119,18 @@ class NR_FULL_EXPORTER {
 
 			if ( is_array( $bodyImages ) ) {
 				$bodyImages = array_map( function ( $i ) {
-					return isset( $i['images'] ) ? $i['images']['ID'] : $i['image']['ID'];
+					if ( isset( $i['images']['ID'] ) ) {
+						return $i['images']['ID'];
+					}
+
+					if ( isset( $i['image']['ID'] ) ) {
+						return $i['image']['ID'];
+					}
+
+					return null;
 				}, $bodyImages );
 
-				$bodyImages = implode( '|', $bodyImages );
+				$bodyImages = implode( '|', array_filter( $bodyImages ) );
 			}
 
 
@@ -129,12 +143,18 @@ class NR_FULL_EXPORTER {
 				$this->getMetaValueFromKey( '_yoast_wpseo_metadesc', $keys ),
 				get_page_uri( $page->post_parent ) ? get_page_uri( $page->post_parent ) : 0,
 				$page->post_name,
-				wp_slash( $page->post_content ),
+			);
+
+			if ( $includeContent ) {
+				$row[] = wp_slash( $page->post_content );
+			}
+
+			$row = array_merge( $row, array(
 				get_page_template_slug( $page->ID ),
 				$this->getMetaValueFromKey( 'nr_page_type', $keys ),
 				get_post_thumbnail_id( $page->ID ),
 				$bodyImages
-			);
+			) );
 			if ( ! empty( $result ) ) {
 				foreach ( $result as $meta_key ) {
 					$row[] = $this->getMetaValueFromKey( $meta_key, $keys );
@@ -169,6 +189,10 @@ class NR_FULL_EXPORTER {
 
 	public function exportPages() {
 		return $this->processAllPages();
+	}
+
+	public function exportFieldsOnly() {
+		return $this->processAllPages( false );
 	}
 
 	private function processContentOnlyPages() {
@@ -298,6 +322,13 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
 		WP_CLI::success( "Exported to {$path['url']}" );
 		WP_CLI::success( "Exported to {$path['path']}" );
 	} );
+
+	WP_CLI::add_command( 'nr-full-export-fields-only', function () {
+		WP_CLI::log( 'Starting Fields-Only Export' );
+		$path = run_nr_full_fields_only_export();
+		WP_CLI::success( "Exported to {$path['url']}" );
+		WP_CLI::success( "Exported to {$path['path']}" );
+	} );
 }
 
 
@@ -318,6 +349,17 @@ function run_nr_full_content_export() {
 	$time = date( 'm_d_Y_h-i-s_a', time() );
 
 	return NR_FULL_EXPORTER::arrayToCsv( $pages, "content-only-export-$time.csv" );
+}
+
+
+// Runs the fields-only (everything except content) export and writes the CSV. Shared by the
+// WP-CLI command and the admin-post handler below.
+function run_nr_full_fields_only_export() {
+	$pages = ( new NR_FULL_EXPORTER() )->exportFieldsOnly();
+	date_default_timezone_set( 'America/Denver' );
+	$time = date( 'm_d_Y_h-i-s_a', time() );
+
+	return NR_FULL_EXPORTER::arrayToCsv( $pages, "fields-only-export-$time.csv" );
 }
 
 
@@ -352,6 +394,20 @@ add_action( 'admin_post_nr_full_run_content_export', function () {
 	run_nr_full_content_export();
 
 	wp_safe_redirect( add_query_arg( 'nr_full_content_export', 'done', admin_url( 'admin.php?page=nr-full-export' ) ) );
+	exit;
+} );
+
+// Handles the "Run Fields-Only Export" button: runs the fields-only export in-process, then redirects back.
+add_action( 'admin_post_nr_full_run_fields_only_export', function () {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( 'Unauthorized', 403 );
+	}
+	check_admin_referer( 'nr_full_run_fields_only_export' );
+
+	@set_time_limit( 0 );
+	run_nr_full_fields_only_export();
+
+	wp_safe_redirect( add_query_arg( 'nr_full_fields_only_export', 'done', admin_url( 'admin.php?page=nr-full-export' ) ) );
 	exit;
 } );
 
@@ -428,6 +484,10 @@ function nr_full_export_page() {
 		echo "<div class='updated'><p><strong>Content-only export complete.</strong></p></div>";
 	}
 
+	if ( isset( $_GET['nr_full_fields_only_export'] ) && $_GET['nr_full_fields_only_export'] === 'done' ) {
+		echo "<div class='updated'><p><strong>Fields-only export complete.</strong></p></div>";
+	}
+
 	// List Available Files
 	$files = nr_full_list_export_files();
 
@@ -448,16 +508,23 @@ function nr_full_export_page() {
         </form>
 
         <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block">
+			<?php wp_nonce_field( 'nr_full_run_fields_only_export' ); ?>
+            <input type="hidden" name="action" value="nr_full_run_fields_only_export">
+            <button type="submit" class="button button-primary">Run Fields-Only Export</button>
+        </form>
+
+        <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block">
 			<?php wp_nonce_field( 'nr_full_purge_export' ); ?>
             <input type="hidden" name="action" value="nr_full_purge_export">
             <button type="submit" class="button button-delete" onclick="return confirm('Delete all existing export files?');">Purge Old Exports</button>
         </form>
 
         <h2>CLI Commands</h2>
-        <p>Both exports are also available via WP-CLI, for scripting or scheduled runs:</p>
+        <p>All exports are also available via WP-CLI, for scripting or scheduled runs:</p>
         <ul>
             <li><code>wp nr-full-export-all</code> &mdash; runs the full fields export (same as "Run Full Export" above).<br>Example: <code>wp nr-full-export-all</code></li>
             <li><code>wp nr-full-export-content</code> &mdash; runs the content-only export (same as "Run Content-Only Export" above).<br>Example: <code>wp nr-full-export-content</code></li>
+            <li><code>wp nr-full-export-fields-only</code> &mdash; runs the fields-only export, i.e. everything the full export has except the content column (same as "Run Fields-Only Export" above).<br>Example: <code>wp nr-full-export-fields-only</code></li>
         </ul>
 
         <h2>Available Files in Exports Folder</h2>
