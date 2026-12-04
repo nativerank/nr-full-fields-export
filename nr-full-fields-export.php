@@ -4,7 +4,7 @@
 Plugin Name: NR Full Fields Export
 Plugin URI: http://URI_Of_Page_Describing_Plugin_and_Updates
 Description: Exports all page data (H1, Title Tags, Metadata, site structure, and custom fields) to CSV directly from the admin GUI - no terminal/WP-CLI step required.
-Version: 1.34
+Version: 1.35
 Author: NativeRank
 Author URI: https://www.nativerank.com
 License: A "Slug" license name e.g. GPL2
@@ -379,7 +379,7 @@ function run_nr_full_fields_only_export() {
 	date_default_timezone_set( 'America/Denver' );
 	$time = date( 'm_d_Y_h-i-s_a', time() );
 
-	return ( new NR_FULL_EXPORTER() )->exportFieldsOnly( "fields-only-export-$time.csv" );
+	return ( new NR_FULL_EXPORTER() )->exportFieldsOnly( "fields-no-content-export-$time.csv" );
 }
 
 
@@ -522,15 +522,15 @@ function nr_full_export_page() {
         </form>
 
         <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block">
-			<?php wp_nonce_field( 'nr_full_run_content_export' ); ?>
-            <input type="hidden" name="action" value="nr_full_run_content_export">
-            <button type="submit" class="button button-primary">Run Content-Only Export</button>
-        </form>
-
-        <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block">
 			<?php wp_nonce_field( 'nr_full_run_fields_only_export' ); ?>
             <input type="hidden" name="action" value="nr_full_run_fields_only_export">
             <button type="submit" class="button button-primary">Run Fields - No Content Export</button>
+        </form>
+
+        <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block">
+			<?php wp_nonce_field( 'nr_full_run_content_export' ); ?>
+            <input type="hidden" name="action" value="nr_full_run_content_export">
+            <button type="submit" class="button button-primary">Run Content-Only Export</button>
         </form>
 
         <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline-block">
@@ -544,8 +544,8 @@ function nr_full_export_page() {
         <p><strong>CLI SSH (Kinsta credentials) &gt; cd public:</strong></p>
         <ul>
             <li><code>wp nr-full-export-all</code> &mdash; runs the full fields export (same as "Run Full Export" above).</li>
-            <li><code>wp nr-full-export-content</code> &mdash; runs the content-only export (same as "Run Content-Only Export" above).</li>
             <li><code>wp nr-fields-no-content-export</code> &mdash; runs the same columns as the full export, but with the content column values left empty (same as "Run Fields - No Content Export" above).</li>
+            <li><code>wp nr-full-export-content</code> &mdash; runs the content-only export (same as "Run Content-Only Export" above).</li>
         </ul>
 
         <h2>Available Files in Exports Folder</h2>
