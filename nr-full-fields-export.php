@@ -4,7 +4,7 @@
 Plugin Name: NR Full Fields Export
 Plugin URI: http://URI_Of_Page_Describing_Plugin_and_Updates
 Description: Exports all page data (H1, Title Tags, Metadata, site structure, and custom fields) to CSV directly from the admin GUI - no terminal/WP-CLI step required.
-Version: 1.31
+Version: 1.32
 Author: NativeRank
 Author URI: http://URI_Of_The_Plugin_Author
 License: A "Slug" license name e.g. GPL2
@@ -94,18 +94,12 @@ class NR_FULL_EXPORTER {
 			'meta_description',
 			'parent_page',
 			'slug',
-		);
-
-		if ( $includeContent ) {
-			$titles[] = 'content';
-		}
-
-		$titles = array_merge( $titles, array(
+			'content',
 			'template',
 			'page_type',
 			'featured_image',
 			'body_images'
-		) );
+		);
 
 
 		$titles = array_merge( $titles, $result, $CF_KEYS );
@@ -143,18 +137,12 @@ class NR_FULL_EXPORTER {
 				$this->getMetaValueFromKey( '_yoast_wpseo_metadesc', $keys ),
 				get_page_uri( $page->post_parent ) ? get_page_uri( $page->post_parent ) : 0,
 				$page->post_name,
-			);
-
-			if ( $includeContent ) {
-				$row[] = wp_slash( $page->post_content );
-			}
-
-			$row = array_merge( $row, array(
+				$includeContent ? wp_slash( $page->post_content ) : '',
 				get_page_template_slug( $page->ID ),
 				$this->getMetaValueFromKey( 'nr_page_type', $keys ),
 				get_post_thumbnail_id( $page->ID ),
 				$bodyImages
-			) );
+			);
 			if ( ! empty( $result ) ) {
 				foreach ( $result as $meta_key ) {
 					$row[] = $this->getMetaValueFromKey( $meta_key, $keys );
@@ -323,8 +311,8 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
 		WP_CLI::success( "Exported to {$path['path']}" );
 	} );
 
-	WP_CLI::add_command( 'nr-full-export-fields-only', function () {
-		WP_CLI::log( 'Starting Fields-Only Export' );
+	WP_CLI::add_command( 'nr-fields-no-content-export', function () {
+		WP_CLI::log( 'Starting Fields - No Content Export' );
 		$path = run_nr_full_fields_only_export();
 		WP_CLI::success( "Exported to {$path['url']}" );
 		WP_CLI::success( "Exported to {$path['path']}" );
@@ -525,7 +513,7 @@ function nr_full_export_page() {
         <ul>
             <li><code>wp nr-full-export-all</code> &mdash; runs the full fields export (same as "Run Full Export" above).<br>Example: <code>wp nr-full-export-all</code></li>
             <li><code>wp nr-full-export-content</code> &mdash; runs the content-only export (same as "Run Content-Only Export" above).<br>Example: <code>wp nr-full-export-content</code></li>
-            <li><code>wp nr-full-export-fields-only</code> &mdash; runs the fields-only export, i.e. everything the full export has except the content column (same as "Run Fields - No Content Export" above).<br>Example: <code>wp nr-full-export-fields-only</code></li>
+            <li><code>wp nr-fields-no-content-export</code> &mdash; runs the same columns as the full export, but with the content column values left empty (same as "Run Fields - No Content Export" above).<br>Example: <code>wp nr-fields-no-content-export</code></li>
         </ul>
 
         <h2>Available Files in Exports Folder</h2>
