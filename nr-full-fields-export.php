@@ -6,7 +6,7 @@ Plugin URI: http://URI_Of_Page_Describing_Plugin_and_Updates
 Description: Exports all page data (H1, Title Tags, Metadata, site structure, and custom fields) to CSV directly from the admin GUI - no terminal/WP-CLI step required.
 Version: 1.33
 Author: NativeRank
-Author URI: http://URI_Of_The_Plugin_Author
+Author URI: https://www.nativerank.com
 License: A "Slug" license name e.g. GPL2
 */
 
