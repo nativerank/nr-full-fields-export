@@ -4,7 +4,7 @@
 Plugin Name: NR Full Fields Export
 Plugin URI: http://URI_Of_Page_Describing_Plugin_and_Updates
 Description: Exports all page data (H1, Title Tags, Metadata, site structure, and custom fields) to CSV directly from the admin GUI - no terminal/WP-CLI step required.
-Version: 1.32
+Version: 1.33
 Author: NativeRank
 Author URI: http://URI_Of_The_Plugin_Author
 License: A "Slug" license name e.g. GPL2
@@ -30,6 +30,8 @@ add_action( 'plugins_loaded', function () {
 
 class NR_FULL_EXPORTER {
 
+	const BATCH_SIZE = 500;
+
 	public $progress;
 
 	private function getMetaValueFromKey( $meta_key = '', $values = [] ) {
@@ -44,34 +46,63 @@ class NR_FULL_EXPORTER {
 		return null;
 	}
 
-	private function processAllPages( $includeContent = true ) {
+	private function openCsvFile( $csvFile ) {
+		$uploads_dir = trailingslashit( wp_upload_dir()['basedir'] ) . 'nr-full-exports/';
+		wp_mkdir_p( $uploads_dir );
 
-		$out      = array();
-		$defaults = array(
-			'depth'        => 0,
-			'show_date'    => '',
-			'date_format'  => get_option( 'date_format' ),
-			'child_of'     => 0,
-			'exclude'      => '',
-			'title'        => __( 'Pages' ),
-			'echo'         => 1,
-			'authors'      => '',
-			'sort_column'  => 'menu_order, post_title',
-			'link_before'  => '',
-			'link_after'   => '',
-			'item_spacing' => 'preserve',
-			'walker'       => '',
+		$fileHandle = fopen( $uploads_dir . $csvFile, "w" );
+
+		if ( $fileHandle === false ) {
+			die( "Error: Cannot open the file for writing." );
+		}
+
+		fwrite( $fileHandle, chr( 239 ) . chr( 187 ) . chr( 191 ) );
+
+		return $fileHandle;
+	}
+
+	private function writeCsvRow( $fileHandle, $row ) {
+		$cleanRow = array_map( function ( $field ) {
+
+			$field = mb_convert_encoding( $field, 'UTF-8', 'auto' );
+			$field = str_replace( [ "\r", "\n" ], ' ', $field );
+			// Escape double quotes (CSV requires "" for a quote inside a quoted string)
+			$field = str_replace( '"', '""', $field );
+
+			// Manually wrap fields in double quotes
+			return "\"$field\"";
+
+		}, $row );
+
+		fputs( $fileHandle, implode( ",", $cleanRow ) . PHP_EOL );
+	}
+
+	private function finalizeCsvFile( $fileHandle, $csvFile ) {
+		fclose( $fileHandle );
+
+		return [
+			'url'  => trailingslashit( wp_upload_dir()['baseurl'] ) . 'nr-full-exports/' . $csvFile,
+			'path' => NR_FULL_EXPORT_FOLDER . $csvFile
+		];
+	}
+
+	private function countPublishedPages() {
+		global $wpdb;
+
+		return (int) $wpdb->get_var(
+			"SELECT COUNT(*) FROM $wpdb->posts WHERE post_type = 'page' AND post_status = 'publish'"
 		);
+	}
 
-		$r                 = wp_parse_args( '', $defaults );
-		$r['hierarchical'] = 0;
-		$pages             = get_pages( $r );
-
-		$this->progress = $this->startProgress( 'Gathering Pages', count( $pages ) );
+	// Streams rows straight to the CSV file in fixed-size batches (ordered by ID at the query
+	// level, so no post-hoc sort is needed) instead of holding every page's full data - including
+	// post_content - in memory simultaneously. wp_suspend_cache_addition() stops WP's object/meta
+	// cache from growing unbounded across the whole run; both are needed to keep memory flat
+	// regardless of total page count or content size.
+	private function processAllPages( $includeContent, $csvFile ) {
 
 		$fieldOption = get_option( 'nativerank_seo_1055__cf_fields', [] );
-
-		$CF_KEYS = array_keys( $fieldOption );
+		$CF_KEYS     = array_keys( $fieldOption );
 
 		global $wpdb;
 
@@ -85,8 +116,7 @@ class NR_FULL_EXPORTER {
 			}, $result );
 		}
 
-
-		$titles = array(
+		$titles = array_merge( array(
 			'id',
 			'label',
 			'h1',
@@ -99,198 +129,204 @@ class NR_FULL_EXPORTER {
 			'page_type',
 			'featured_image',
 			'body_images'
+		), $result, $CF_KEYS );
+
+		$this->progress = $this->startProgress( 'Gathering Pages', $this->countPublishedPages() );
+
+		$fileHandle = $this->openCsvFile( $csvFile );
+		fputcsv( $fileHandle, $titles );
+
+		$wasCacheSuspended = wp_suspend_cache_addition();
+		wp_suspend_cache_addition( true );
+
+		try {
+			$offset = 0;
+
+			do {
+				$pages = get_pages( array(
+					'hierarchical' => 0,
+					'sort_column'  => 'ID',
+					'sort_order'   => 'ASC',
+					'number'       => self::BATCH_SIZE,
+					'offset'       => $offset,
+				) );
+
+				foreach ( $pages as $page ) {
+
+					$bodyImages = get_field( 'body_images', $page->ID );
+
+					if ( is_array( $bodyImages ) ) {
+						$bodyImages = array_map( function ( $i ) {
+							if ( isset( $i['images']['ID'] ) ) {
+								return $i['images']['ID'];
+							}
+
+							if ( isset( $i['image']['ID'] ) ) {
+								return $i['image']['ID'];
+							}
+
+							return null;
+						}, $bodyImages );
+
+						$bodyImages = implode( '|', array_filter( $bodyImages ) );
+					}
+
+					$keys = get_post_custom( $page->ID );
+					$row  = array(
+						$page->ID,
+						$page->post_title,
+						$this->getMetaValueFromKey( 'NR - H1', $keys ),
+						$this->getMetaValueFromKey( '_yoast_wpseo_title', $keys ),
+						$this->getMetaValueFromKey( '_yoast_wpseo_metadesc', $keys ),
+						get_page_uri( $page->post_parent ) ? get_page_uri( $page->post_parent ) : 0,
+						$page->post_name,
+						$includeContent ? wp_slash( $page->post_content ) : '',
+						get_page_template_slug( $page->ID ),
+						$this->getMetaValueFromKey( 'nr_page_type', $keys ),
+						get_post_thumbnail_id( $page->ID ),
+						$bodyImages
+					);
+
+					if ( ! empty( $result ) ) {
+						foreach ( $result as $meta_key ) {
+							$row[] = $this->getMetaValueFromKey( $meta_key, $keys );
+						}
+					}
+
+					if ( ! empty( $fieldOption ) ) {
+						foreach ( $fieldOption as $clean_cf_key ) {
+							$row[] = $this->getMetaValueFromKey( $clean_cf_key, $keys );
+						}
+					}
+
+					$this->writeCsvRow( $fileHandle, $row );
+
+					if ( $this->progress ) {
+						$this->progress->tick();
+					}
+				}
+
+				$offset += self::BATCH_SIZE;
+			} while ( count( $pages ) === self::BATCH_SIZE );
+		} finally {
+			wp_suspend_cache_addition( $wasCacheSuspended );
+		}
+
+		if ( $this->progress ) {
+			$this->progress->finish();
+		}
+
+		return $this->finalizeCsvFile( $fileHandle, $csvFile );
+	}
+
+	public function exportPages( $csvFile ) {
+		return $this->processAllPages( true, $csvFile );
+	}
+
+	public function exportFieldsOnly( $csvFile ) {
+		return $this->processAllPages( false, $csvFile );
+	}
+
+	// Walks a page's ancestor chain using a preloaded id => [parent, slug] map instead of
+	// get_page_uri()'s per-ancestor DB lookups, so computing every page's full hierarchical path
+	// up front (for sorting) costs one bulk query total, not one query per ancestor per page.
+	private function buildPageUri( $pageId, $pagesById ) {
+		$segments = array();
+		$current  = $pageId;
+		$seen     = array();
+
+		while ( $current && isset( $pagesById[ $current ] ) && ! isset( $seen[ $current ] ) ) {
+			$seen[ $current ] = true;
+			$segments[]       = $pagesById[ $current ]['slug'];
+			$current          = $pagesById[ $current ]['parent'];
+		}
+
+		return implode( '/', array_reverse( $segments ) );
+	}
+
+	// Two-pass: first builds a lightweight id => url index (no post_content involved) and sorts
+	// that, then fetches and writes content in small batches in that already-sorted order - so
+	// the final CSV is alphabetical by url exactly as before, without ever holding every page's
+	// content in memory at once.
+	private function processContentOnlyPages( $csvFile ) {
+
+		global $wpdb;
+
+		$pageRows = $wpdb->get_results(
+			"SELECT ID, post_parent, post_name FROM $wpdb->posts WHERE post_type = 'page' AND post_status = 'publish'"
 		);
 
-
-		$titles = array_merge( $titles, $result, $CF_KEYS );
-
-
-		$out[] = $titles;
-
-		foreach ( $pages as $page ) {
-
-			$bodyImages = get_field( 'body_images', $page->ID );
-
-			if ( is_array( $bodyImages ) ) {
-				$bodyImages = array_map( function ( $i ) {
-					if ( isset( $i['images']['ID'] ) ) {
-						return $i['images']['ID'];
-					}
-
-					if ( isset( $i['image']['ID'] ) ) {
-						return $i['image']['ID'];
-					}
-
-					return null;
-				}, $bodyImages );
-
-				$bodyImages = implode( '|', array_filter( $bodyImages ) );
-			}
-
-
-			$keys = get_post_custom( $page->ID );
-			$row  = array(
-				$page->ID,
-				$page->post_title,
-				$this->getMetaValueFromKey( 'NR - H1', $keys ),
-				$this->getMetaValueFromKey( '_yoast_wpseo_title', $keys ),
-				$this->getMetaValueFromKey( '_yoast_wpseo_metadesc', $keys ),
-				get_page_uri( $page->post_parent ) ? get_page_uri( $page->post_parent ) : 0,
-				$page->post_name,
-				$includeContent ? wp_slash( $page->post_content ) : '',
-				get_page_template_slug( $page->ID ),
-				$this->getMetaValueFromKey( 'nr_page_type', $keys ),
-				get_post_thumbnail_id( $page->ID ),
-				$bodyImages
+		$pagesById = array();
+		foreach ( $pageRows as $row ) {
+			$pagesById[ (int) $row->ID ] = array(
+				'parent' => (int) $row->post_parent,
+				'slug'   => $row->post_name,
 			);
-			if ( ! empty( $result ) ) {
-				foreach ( $result as $meta_key ) {
-					$row[] = $this->getMetaValueFromKey( $meta_key, $keys );
+		}
+
+		$urlIndex = array();
+		foreach ( $pagesById as $id => $data ) {
+			$urlIndex[] = array(
+				'id'  => $id,
+				'url' => trailingslashit( NR_FULL_CONTENT_EXPORT_DOMAIN . '/' . $this->buildPageUri( $id, $pagesById ) ),
+			);
+		}
+
+		usort( $urlIndex, function ( $a, $b ) {
+			return strcasecmp( $a['url'], $b['url'] );
+		} );
+
+		$this->progress = $this->startProgress( 'Gathering Content', count( $urlIndex ) );
+
+		$fileHandle = $this->openCsvFile( $csvFile );
+		fputcsv( $fileHandle, array( 'url', 'content' ) );
+
+		$wasCacheSuspended = wp_suspend_cache_addition();
+		wp_suspend_cache_addition( true );
+
+		try {
+			foreach ( array_chunk( $urlIndex, self::BATCH_SIZE ) as $batch ) {
+				$ids = wp_list_pluck( $batch, 'id' );
+
+				$posts = get_posts( array(
+					'post_type'              => 'page',
+					'post__in'               => $ids,
+					'orderby'                => 'post__in',
+					'numberposts'            => count( $ids ),
+					'update_post_meta_cache' => false,
+					'update_post_term_cache' => false,
+				) );
+
+				$postsById = array();
+				foreach ( $posts as $post ) {
+					$postsById[ $post->ID ] = $post;
+				}
+
+				foreach ( $batch as $entry ) {
+					$post    = isset( $postsById[ $entry['id'] ] ) ? $postsById[ $entry['id'] ] : null;
+					$content = $post ? wp_slash( $post->post_content ) : '';
+
+					$this->writeCsvRow( $fileHandle, array( $entry['url'], $content ) );
+
+					if ( $this->progress ) {
+						$this->progress->tick();
+					}
 				}
 			}
-
-			if ( ! empty( $fieldOption ) ) {
-				foreach ( $fieldOption as $clean_cf_key ) {
-					$row[] = $this->getMetaValueFromKey( $clean_cf_key, $keys );
-				}
-			}
-
-			$out[] = $row;
-
-			if ( $this->progress ) {
-				$this->progress->tick();
-			}
+		} finally {
+			wp_suspend_cache_addition( $wasCacheSuspended );
 		}
 
 		if ( $this->progress ) {
 			$this->progress->finish();
 		}
 
-		$header = array_shift( $out );
-		usort( $out, function ( $a, $b ) {
-			return $a[0] <=> $b[0];
-		} );
-		array_unshift( $out, $header );
-
-		return $out;
+		return $this->finalizeCsvFile( $fileHandle, $csvFile );
 	}
 
-	public function exportPages() {
-		return $this->processAllPages();
+	public function exportContentOnly( $csvFile ) {
+		return $this->processContentOnlyPages( $csvFile );
 	}
-
-	public function exportFieldsOnly() {
-		return $this->processAllPages( false );
-	}
-
-	private function processContentOnlyPages() {
-
-		$out      = array( array( 'url', 'content' ) );
-		$defaults = array(
-			'depth'        => 0,
-			'show_date'    => '',
-			'date_format'  => get_option( 'date_format' ),
-			'child_of'     => 0,
-			'exclude'      => '',
-			'title'        => __( 'Pages' ),
-			'echo'         => 1,
-			'authors'      => '',
-			'sort_column'  => 'menu_order, post_title',
-			'link_before'  => '',
-			'link_after'   => '',
-			'item_spacing' => 'preserve',
-			'walker'       => '',
-		);
-
-		$r                 = wp_parse_args( '', $defaults );
-		$r['hierarchical'] = 0;
-		$pages             = get_pages( $r );
-
-		$this->progress = $this->startProgress( 'Gathering Content', count( $pages ) );
-
-		foreach ( $pages as $page ) {
-			$url = trailingslashit( NR_FULL_CONTENT_EXPORT_DOMAIN . '/' . get_page_uri( $page->ID ) );
-
-			$out[] = array( $url, wp_slash( $page->post_content ) );
-
-			if ( $this->progress ) {
-				$this->progress->tick();
-			}
-		}
-
-		if ( $this->progress ) {
-			$this->progress->finish();
-		}
-
-		$header = array_shift( $out );
-		usort( $out, function ( $a, $b ) {
-			return strcasecmp( $a[0], $b[0] );
-		} );
-		array_unshift( $out, $header );
-
-		return $out;
-	}
-
-	public function exportContentOnly() {
-		return $this->processContentOnlyPages();
-	}
-
-	public static function arrayToCsv( $data = [], $csvFile = 'full-seo-export.csv' ) {
-
-		$progress = null;
-		if ( defined( 'WP_CLI' ) && WP_CLI ) {
-			$progress = \WP_CLI\Utils\make_progress_bar( 'Adding data to CSV', count( $data ) - 1 );
-		}
-
-		$uploads_dir = trailingslashit( wp_upload_dir()['basedir'] ) . 'nr-full-exports/';
-		wp_mkdir_p( $uploads_dir );
-
-
-		// Open the file for writing
-		$fileHandle = fopen( $uploads_dir . $csvFile, "w" );
-
-		if ( $fileHandle === false ) {
-			die( "Error: Cannot open the file for writing." );
-		}
-
-		fwrite( $fileHandle, chr( 239 ) . chr( 187 ) . chr( 191 ) );
-
-		fputcsv( $fileHandle, $data[0] );
-
-
-		for ( $i = 1; $i < count( $data ); $i ++ ) {
-			$cleanRow = array_map( function ( $field ) {
-
-				$field = mb_convert_encoding( $field, 'UTF-8', 'auto' );
-				$field = str_replace( [ "\r", "\n" ], ' ', $field );
-				// Escape double quotes (CSV requires "" for a quote inside a quoted string)
-				$field = str_replace( '"', '""', $field );
-
-				// Manually wrap fields in double quotes
-				return "\"$field\"";
-
-			}, $data[ $i ] );
-
-			fputs( $fileHandle, implode( ",", $cleanRow ) . PHP_EOL );
-
-			if ( $progress ) {
-				$progress->tick();
-			}
-		}
-
-
-		fclose( $fileHandle );
-
-		if ( $progress ) {
-			$progress->finish();
-		}
-
-		return [
-			'url'  => trailingslashit( wp_upload_dir()['baseurl'] ) . 'nr-full-exports/' . $csvFile,
-			'path' => NR_FULL_EXPORT_FOLDER . $csvFile
-		];
-	}
-
 
 }
 
@@ -322,32 +358,29 @@ if ( defined( 'WP_CLI' ) && WP_CLI ) {
 
 // Runs the export and writes the CSV. Shared by the WP-CLI command and the admin-post handler below.
 function run_nr_full_export() {
-	$pages = ( new NR_FULL_EXPORTER() )->exportPages();
 	date_default_timezone_set( 'America/Denver' );
 	$time = date( 'm_d_Y_h-i-s_a', time() );
 
-	return NR_FULL_EXPORTER::arrayToCsv( $pages, "full-seo-export-$time.csv" );
+	return ( new NR_FULL_EXPORTER() )->exportPages( "full-seo-export-$time.csv" );
 }
 
 
 // Runs the content-only export and writes the CSV. Shared by the WP-CLI command and the admin-post handler below.
 function run_nr_full_content_export() {
-	$pages = ( new NR_FULL_EXPORTER() )->exportContentOnly();
 	date_default_timezone_set( 'America/Denver' );
 	$time = date( 'm_d_Y_h-i-s_a', time() );
 
-	return NR_FULL_EXPORTER::arrayToCsv( $pages, "content-only-export-$time.csv" );
+	return ( new NR_FULL_EXPORTER() )->exportContentOnly( "content-only-export-$time.csv" );
 }
 
 
 // Runs the fields-only (everything except content) export and writes the CSV. Shared by the
 // WP-CLI command and the admin-post handler below.
 function run_nr_full_fields_only_export() {
-	$pages = ( new NR_FULL_EXPORTER() )->exportFieldsOnly();
 	date_default_timezone_set( 'America/Denver' );
 	$time = date( 'm_d_Y_h-i-s_a', time() );
 
-	return NR_FULL_EXPORTER::arrayToCsv( $pages, "fields-only-export-$time.csv" );
+	return ( new NR_FULL_EXPORTER() )->exportFieldsOnly( "fields-only-export-$time.csv" );
 }
 
 
