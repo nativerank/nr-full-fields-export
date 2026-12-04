@@ -4,7 +4,7 @@
 Plugin Name: NR Full Fields Export
 Plugin URI: http://URI_Of_Page_Describing_Plugin_and_Updates
 Description: Exports all page data (H1, Title Tags, Metadata, site structure, and custom fields) to CSV directly from the admin GUI - no terminal/WP-CLI step required.
-Version: 1.33
+Version: 1.34
 Author: NativeRank
 Author URI: https://www.nativerank.com
 License: A "Slug" license name e.g. GPL2
@@ -96,9 +96,10 @@ class NR_FULL_EXPORTER {
 
 	// Streams rows straight to the CSV file in fixed-size batches (ordered by ID at the query
 	// level, so no post-hoc sort is needed) instead of holding every page's full data - including
-	// post_content - in memory simultaneously. wp_suspend_cache_addition() stops WP's object/meta
-	// cache from growing unbounded across the whole run; both are needed to keep memory flat
-	// regardless of total page count or content size.
+	// post_content - in memory simultaneously. clean_post_cache() after each page releases its
+	// cache entries once we're done with it, so the object/meta cache stays bounded to roughly
+	// one batch instead of growing across the whole run, without suspending cache addition
+	// outright (which would also defeat the reuse between get_field()/get_post_custom() below).
 	private function processAllPages( $includeContent, $csvFile ) {
 
 		$fieldOption = get_option( 'nativerank_seo_1055__cf_fields', [] );
@@ -136,81 +137,82 @@ class NR_FULL_EXPORTER {
 		$fileHandle = $this->openCsvFile( $csvFile );
 		fputcsv( $fileHandle, $titles );
 
-		$wasCacheSuspended = wp_suspend_cache_addition();
-		wp_suspend_cache_addition( true );
+		$offset = 0;
 
-		try {
-			$offset = 0;
+		do {
+			$pages = get_pages( array(
+				'hierarchical' => 0,
+				'sort_column'  => 'ID',
+				'sort_order'   => 'ASC',
+				'number'       => self::BATCH_SIZE,
+				'offset'       => $offset,
+			) );
 
-			do {
-				$pages = get_pages( array(
-					'hierarchical' => 0,
-					'sort_column'  => 'ID',
-					'sort_order'   => 'ASC',
-					'number'       => self::BATCH_SIZE,
-					'offset'       => $offset,
-				) );
+			foreach ( $pages as $page ) {
 
-				foreach ( $pages as $page ) {
+				$bodyImages = get_field( 'body_images', $page->ID );
 
-					$bodyImages = get_field( 'body_images', $page->ID );
-
-					if ( is_array( $bodyImages ) ) {
-						$bodyImages = array_map( function ( $i ) {
-							if ( isset( $i['images']['ID'] ) ) {
-								return $i['images']['ID'];
-							}
-
-							if ( isset( $i['image']['ID'] ) ) {
-								return $i['image']['ID'];
-							}
-
-							return null;
-						}, $bodyImages );
-
-						$bodyImages = implode( '|', array_filter( $bodyImages ) );
-					}
-
-					$keys = get_post_custom( $page->ID );
-					$row  = array(
-						$page->ID,
-						$page->post_title,
-						$this->getMetaValueFromKey( 'NR - H1', $keys ),
-						$this->getMetaValueFromKey( '_yoast_wpseo_title', $keys ),
-						$this->getMetaValueFromKey( '_yoast_wpseo_metadesc', $keys ),
-						get_page_uri( $page->post_parent ) ? get_page_uri( $page->post_parent ) : 0,
-						$page->post_name,
-						$includeContent ? wp_slash( $page->post_content ) : '',
-						get_page_template_slug( $page->ID ),
-						$this->getMetaValueFromKey( 'nr_page_type', $keys ),
-						get_post_thumbnail_id( $page->ID ),
-						$bodyImages
-					);
-
-					if ( ! empty( $result ) ) {
-						foreach ( $result as $meta_key ) {
-							$row[] = $this->getMetaValueFromKey( $meta_key, $keys );
+				if ( is_array( $bodyImages ) ) {
+					$bodyImages = array_map( function ( $i ) {
+						if ( isset( $i['images']['ID'] ) ) {
+							return $i['images']['ID'];
 						}
-					}
 
-					if ( ! empty( $fieldOption ) ) {
-						foreach ( $fieldOption as $clean_cf_key ) {
-							$row[] = $this->getMetaValueFromKey( $clean_cf_key, $keys );
+						if ( isset( $i['image']['ID'] ) ) {
+							return $i['image']['ID'];
 						}
-					}
 
-					$this->writeCsvRow( $fileHandle, $row );
+						return null;
+					}, $bodyImages );
 
-					if ( $this->progress ) {
-						$this->progress->tick();
+					$bodyImages = implode( '|', array_filter( $bodyImages ) );
+				}
+
+				$keys      = get_post_custom( $page->ID );
+				$parentUri = get_page_uri( $page->post_parent );
+				$row       = array(
+					$page->ID,
+					$page->post_title,
+					$this->getMetaValueFromKey( 'NR - H1', $keys ),
+					$this->getMetaValueFromKey( '_yoast_wpseo_title', $keys ),
+					$this->getMetaValueFromKey( '_yoast_wpseo_metadesc', $keys ),
+					$parentUri ? $parentUri : 0,
+					$page->post_name,
+					$includeContent ? wp_slash( $page->post_content ) : '',
+					get_page_template_slug( $page->ID ),
+					$this->getMetaValueFromKey( 'nr_page_type', $keys ),
+					get_post_thumbnail_id( $page->ID ),
+					$bodyImages
+				);
+
+				if ( ! empty( $result ) ) {
+					foreach ( $result as $meta_key ) {
+						$row[] = $this->getMetaValueFromKey( $meta_key, $keys );
 					}
 				}
 
-				$offset += self::BATCH_SIZE;
-			} while ( count( $pages ) === self::BATCH_SIZE );
-		} finally {
-			wp_suspend_cache_addition( $wasCacheSuspended );
-		}
+				if ( ! empty( $fieldOption ) ) {
+					foreach ( $fieldOption as $clean_cf_key ) {
+						$row[] = $this->getMetaValueFromKey( $clean_cf_key, $keys );
+					}
+				}
+
+				$this->writeCsvRow( $fileHandle, $row );
+
+				// Releases this page's post/postmeta cache entries now that we're done with it,
+				// so the object cache stays bounded to roughly one batch instead of growing across
+				// the whole run - without suspending cache addition outright, which would also
+				// defeat the reuse between get_field()/get_post_custom() above and cost far more
+				// in extra queries than it saves in memory.
+				clean_post_cache( $page->ID );
+
+				if ( $this->progress ) {
+					$this->progress->tick();
+				}
+			}
+
+			$offset += self::BATCH_SIZE;
+		} while ( count( $pages ) === self::BATCH_SIZE );
 
 		if ( $this->progress ) {
 			$this->progress->finish();
@@ -281,40 +283,37 @@ class NR_FULL_EXPORTER {
 		$fileHandle = $this->openCsvFile( $csvFile );
 		fputcsv( $fileHandle, array( 'url', 'content' ) );
 
-		$wasCacheSuspended = wp_suspend_cache_addition();
-		wp_suspend_cache_addition( true );
+		foreach ( array_chunk( $urlIndex, self::BATCH_SIZE ) as $batch ) {
+			$ids = wp_list_pluck( $batch, 'id' );
 
-		try {
-			foreach ( array_chunk( $urlIndex, self::BATCH_SIZE ) as $batch ) {
-				$ids = wp_list_pluck( $batch, 'id' );
+			$posts = get_posts( array(
+				'post_type'              => 'page',
+				'post__in'               => $ids,
+				'orderby'                => 'post__in',
+				'numberposts'            => count( $ids ),
+				'update_post_meta_cache' => false,
+				'update_post_term_cache' => false,
+			) );
 
-				$posts = get_posts( array(
-					'post_type'              => 'page',
-					'post__in'               => $ids,
-					'orderby'                => 'post__in',
-					'numberposts'            => count( $ids ),
-					'update_post_meta_cache' => false,
-					'update_post_term_cache' => false,
-				) );
+			$postsById = array();
+			foreach ( $posts as $post ) {
+				$postsById[ $post->ID ] = $post;
+			}
 
-				$postsById = array();
-				foreach ( $posts as $post ) {
-					$postsById[ $post->ID ] = $post;
+			foreach ( $batch as $entry ) {
+				$post    = isset( $postsById[ $entry['id'] ] ) ? $postsById[ $entry['id'] ] : null;
+				$content = $post ? wp_slash( $post->post_content ) : '';
+
+				$this->writeCsvRow( $fileHandle, array( $entry['url'], $content ) );
+
+				if ( $post ) {
+					clean_post_cache( $post->ID );
 				}
 
-				foreach ( $batch as $entry ) {
-					$post    = isset( $postsById[ $entry['id'] ] ) ? $postsById[ $entry['id'] ] : null;
-					$content = $post ? wp_slash( $post->post_content ) : '';
-
-					$this->writeCsvRow( $fileHandle, array( $entry['url'], $content ) );
-
-					if ( $this->progress ) {
-						$this->progress->tick();
-					}
+				if ( $this->progress ) {
+					$this->progress->tick();
 				}
 			}
-		} finally {
-			wp_suspend_cache_addition( $wasCacheSuspended );
 		}
 
 		if ( $this->progress ) {
@@ -544,9 +543,9 @@ function nr_full_export_page() {
         <p>All exports are also available via WP-CLI, for scripting or scheduled runs.</p>
         <p><strong>CLI SSH (Kinsta credentials) &gt; cd public:</strong></p>
         <ul>
-            <li><code>wp nr-full-export-all</code> &mdash; runs the full fields export (same as "Run Full Export" above).<br>Example: <code>wp nr-full-export-all</code></li>
-            <li><code>wp nr-full-export-content</code> &mdash; runs the content-only export (same as "Run Content-Only Export" above).<br>Example: <code>wp nr-full-export-content</code></li>
-            <li><code>wp nr-fields-no-content-export</code> &mdash; runs the same columns as the full export, but with the content column values left empty (same as "Run Fields - No Content Export" above).<br>Example: <code>wp nr-fields-no-content-export</code></li>
+            <li><code>wp nr-full-export-all</code> &mdash; runs the full fields export (same as "Run Full Export" above).</li>
+            <li><code>wp nr-full-export-content</code> &mdash; runs the content-only export (same as "Run Content-Only Export" above).</li>
+            <li><code>wp nr-fields-no-content-export</code> &mdash; runs the same columns as the full export, but with the content column values left empty (same as "Run Fields - No Content Export" above).</li>
         </ul>
 
         <h2>Available Files in Exports Folder</h2>
